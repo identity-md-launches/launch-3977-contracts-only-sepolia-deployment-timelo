@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH05} from "../src/TimeLockMerkleDropH05.sol";
+import {MerkleFixture} from "./MerkleFixture.sol";
 
 uint256 constant UNLOCK = 1798668000;
 uint256 constant EXPIRY = 1798754400;
-bytes32 constant ROOT = 0x4126935badce0a784f04cd2a52070af5867710b98f1c608be0638bd2559db1e4;
 address constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
 
-contract DropHandler is Test {
+contract DropHandler is MerkleFixture {
     struct Participant {
         address user;
         uint256 balance;
@@ -18,6 +17,7 @@ contract DropHandler is Test {
     struct Entry {
         uint256 index;
         address claimant;
+        bytes32 leaf;
         uint256 timestamp;
     }
 
@@ -39,7 +39,7 @@ contract DropHandler is Test {
         // Revisit indices often, including adjacent bits on both sides of a word boundary.
         uint256[7] memory indices = [uint256(0), 1, 254, 255, 256, type(uint256).max - 1, type(uint256).max];
         for (uint256 i; i < indices.length; ++i) {
-            entries.push(Entry(indices[i], address(0), 0));
+            entries.push(Entry(indices[i], address(0), bytes32(0), 0));
         }
     }
 
@@ -70,11 +70,24 @@ contract DropHandler is Test {
         }
     }
 
-    function claim(uint256 actorSeed, uint256 indexSeed, bool valid) external {
+    // Half the claims are genuine; the rest have one defect each.
+    function claim(uint256 actorSeed, uint256 indexSeed, uint256 leafSeed, uint256 kind) external {
         address caller = accounts[actorSeed % accounts.length].user;
         Entry storage entry = entries[indexSeed % entries.length];
-        bytes32 leaf = valid ? ROOT : bytes32(0);
-        bytes memory data = abi.encodeCall(drop.claim, (entry.index, leaf, new bytes32[](0)));
+        uint256 n = leafSeed % LEAVES;
+        bytes32 leaf = _leaf(n);
+        bytes32[] memory proof = _proof(n);
+        kind %= 6;
+        bool valid = kind > 2;
+        if (kind == 0) {
+            leaf = _treeRoot();
+            proof = new bytes32[](0);
+        } else if (kind == 1) {
+            leaf = _leaf((n + 1) % LEAVES);
+        } else if (kind == 2) {
+            proof[proof.length - 1] ^= bytes32(uint256(1));
+        }
+        bytes memory data = abi.encodeCall(drop.claim, (entry.index, leaf, proof));
 
         bytes4 expectedError;
         if (block.timestamp < UNLOCK) expectedError = TimeLockMerkleDropH05.NotYetUnlocked.selector;
@@ -84,6 +97,7 @@ contract DropHandler is Test {
 
         if (_call(caller, 0, data, expectedError)) {
             entry.claimant = caller;
+            entry.leaf = leaf;
             entry.timestamp = block.timestamp;
         }
     }
@@ -131,13 +145,13 @@ contract DropHandler is Test {
 
 /// forge-config: default.invariant.runs = 256
 /// forge-config: default.invariant.depth = 64
-contract TimeLockMerkleDropH05InvariantTest is Test {
+contract TimeLockMerkleDropH05InvariantTest is MerkleFixture {
     TimeLockMerkleDropH05 private drop;
     DropHandler private handler;
 
     function setUp() public {
         vm.warp(UNLOCK - 1);
-        drop = new TimeLockMerkleDropH05();
+        drop = _deployWithRoot(_treeRoot());
         handler = new DropHandler(drop);
         targetContract(address(handler));
     }
@@ -166,7 +180,7 @@ contract TimeLockMerkleDropH05InvariantTest is Test {
             assertEq(drop.isClaimed(entry.index), claimed, "bitmap mismatch");
             (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(entry.index);
             assertEq(claimant, entry.claimant, "claimant mismatch");
-            assertEq(leaf, claimed ? ROOT : bytes32(0), "leaf mismatch");
+            assertEq(leaf, entry.leaf, "leaf mismatch");
             assertEq(claimedAt, entry.timestamp, "timestamp mismatch");
         }
     }

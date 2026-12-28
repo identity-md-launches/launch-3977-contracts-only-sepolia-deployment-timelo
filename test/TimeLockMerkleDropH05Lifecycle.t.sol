@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {TimeLockMerkleDropH05} from "../src/TimeLockMerkleDropH05.sol";
+import {MerkleFixture} from "./MerkleFixture.sol";
 import {WalletGas} from "./WalletGas.sol";
 
 /// @dev Make the transfer observable in the wallet-gas comparison. Return one wei
@@ -20,23 +20,24 @@ contract SweepReceiver {
     }
 }
 
-contract TimeLockMerkleDropH05LifecycleTest is WalletGas {
+contract TimeLockMerkleDropH05LifecycleTest is MerkleFixture, WalletGas {
     uint256 private constant UNLOCK = 1798668000;
     uint256 private constant EXPIRY = UNLOCK + 1 days;
 
     TimeLockMerkleDropH05 private drop;
     address private owner;
     address payable private user;
-    bytes32 private root;
 
+    event DropClaimed(
+        uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt
+    );
     event SweptAfterExpiry(address indexed to, uint256 amount);
 
     function setUp() public {
         vm.warp(UNLOCK - 1);
-        drop = new TimeLockMerkleDropH05();
+        drop = _deployWithRoot(_treeRoot());
         owner = drop.owner();
         user = payable(makeAddr("claimant"));
-        root = drop.MERKLE_ROOT();
     }
 
     function _deposit(uint256 amount) private {
@@ -48,22 +49,21 @@ contract TimeLockMerkleDropH05LifecycleTest is WalletGas {
 
     function testClaimAndSweepHandoffAcrossTheWholeWindow() public {
         _deposit(1 wei);
-        // The fixed tree has no supplied participant paths. OpenZeppelin verifies
-        // the root itself with zero siblings, without changing the deployed code.
-        bytes32[] memory proof = new bytes32[](0);
+        bytes32 leaf = _leaf(0);
+        bytes32[] memory proof = _proof(0);
         vm.expectRevert(TimeLockMerkleDropH05.NotYetUnlocked.selector);
-        drop.claim(255, root, proof);
+        drop.claim(255, leaf, proof);
 
         vm.warp(UNLOCK);
-        assertSameAtWalletGas(user, address(drop), abi.encodeCall(drop.claim, (255, root, proof)));
+        assertSameAtWalletGas(user, address(drop), abi.encodeCall(drop.claim, (255, leaf, proof)));
         vm.prank(user);
-        drop.claim(255, root, proof);
+        drop.claim(255, leaf, proof);
 
         vm.warp(EXPIRY - 1);
         vm.startPrank(owner);
         vm.expectRevert(TimeLockMerkleDropH05.AlreadyClaimed.selector);
-        drop.claim(255, root, proof);
-        drop.claim(256, root, proof);
+        drop.claim(255, leaf, proof);
+        drop.claim(256, _leaf(2), _proof(2));
         vm.expectRevert(TimeLockMerkleDropH05.SweepBeforeExpiry.selector);
         drop.sweepAfterExpiry(user);
         vm.stopPrank();
@@ -71,7 +71,7 @@ contract TimeLockMerkleDropH05LifecycleTest is WalletGas {
 
         vm.warp(EXPIRY);
         vm.expectRevert(TimeLockMerkleDropH05.DropExpired.selector);
-        drop.claim(257, root, proof);
+        drop.claim(257, leaf, proof);
         // An intermediate caller cannot sweep on the strength of the owner's tx.origin.
         vm.prank(user, owner);
         vm.expectRevert(TimeLockMerkleDropH05.NotOwner.selector);
@@ -81,8 +81,8 @@ contract TimeLockMerkleDropH05LifecycleTest is WalletGas {
         drop.sweepAfterExpiry(user);
         assertEq(user.balance, 1 wei);
         assertEq(address(drop).balance, 0);
-        _assertClaim(255, user, root, UNLOCK);
-        _assertClaim(256, owner, root, EXPIRY - 1);
+        _assertClaim(255, user, leaf, UNLOCK);
+        _assertClaim(256, owner, _leaf(2), EXPIRY - 1);
         assertFalse(drop.isClaimed(257));
     }
 
@@ -122,35 +122,50 @@ contract TimeLockMerkleDropH05LifecycleTest is WalletGas {
         assertEq(drop.owner(), owner);
         assertEq(drop.totalSupply(), 0);
         vm.prank(user);
-        drop.claim(0, root, new bytes32[](0));
-        _assertClaim(0, user, root, UNLOCK);
+        drop.claim(0, _leaf(2), _proof(2));
+        _assertClaim(0, user, _leaf(2), UNLOCK);
     }
 
-    function testFuzzClaimMatchesOpenZeppelinAndInvalidProofCanBeRetried(
+    /// @dev Any leaf and any list of siblings define a tree, so each run has a genuine proof of a
+    ///      fuzzed length. One flipped bit in the leaf or a sibling must be refused without using up
+    ///      the index, and the genuine claim must then record and emit the caller's own leaf.
+    function testFuzzAlteredProofIsRefusedAndGenuineClaimSucceeds(
         uint256 index,
         bytes32 leaf,
-        bytes32[] calldata proof,
-        bool useRoot
+        bytes32[] memory proof,
+        uint256 position,
+        uint8 bit
     ) public {
-        if (useRoot) leaf = root;
-        bool valid = MerkleProof.verifyCalldata(proof, root, leaf);
-        assertEq(drop.verifyLeaf(leaf, proof), valid);
-        vm.warp(UNLOCK);
-        if (!valid) {
-            vm.prank(owner);
-            vm.expectRevert(TimeLockMerkleDropH05.InvalidProof.selector);
-            drop.claim(index, leaf, proof);
-            assertFalse(drop.isClaimed(index));
-            vm.prank(user);
-            drop.claim(index, root, new bytes32[](0));
-            _assertClaim(index, user, root, UNLOCK);
-        } else {
-            vm.prank(user);
-            drop.claim(index, leaf, proof);
-            _assertClaim(index, user, leaf, UNLOCK);
+        bytes32 root = leaf;
+        for (uint256 i; i < proof.length; ++i) {
+            root = _hashPair(root, proof[i]);
         }
+        drop = _deployWithRoot(root);
+        vm.warp(UNLOCK);
+        assertTrue(drop.verifyLeaf(leaf, proof));
+
+        if (proof.length == 0) {
+            // Here the leaf is the root itself, which anyone can read from the contract.
+            _expectInvalidProof(index, leaf, proof);
+            return;
+        }
+
+        bytes32 flip = bytes32(uint256(1) << bit);
+        assertFalse(drop.verifyLeaf(leaf ^ flip, proof));
+        _expectInvalidProof(index, leaf ^ flip, proof);
+        position = bound(position, 0, proof.length - 1);
+        proof[position] ^= flip;
+        assertFalse(drop.verifyLeaf(leaf, proof));
+        _expectInvalidProof(index, leaf, proof);
+        proof[position] ^= flip;
+
+        vm.expectEmit(true, true, true, true, address(drop));
+        emit DropClaimed(5, index, user, leaf, uint64(UNLOCK));
+        vm.prank(user);
+        drop.claim(index, leaf, proof);
+        _assertClaim(index, user, leaf, UNLOCK);
         vm.warp(EXPIRY);
-        assertEq(drop.verifyLeaf(leaf, proof), valid);
+        assertTrue(drop.verifyLeaf(leaf, proof));
     }
 
     function testFuzzClaimsPackIntoOneWordWithoutAliasingItsNeighbor(uint256 index, uint8 mask) public {
@@ -166,34 +181,43 @@ contract TimeLockMerkleDropH05LifecycleTest is WalletGas {
         bytes32 slot = reads[0];
 
         vm.prank(user);
-        drop.claim(index, root, new bytes32[](0));
+        drop.claim(index, _leaf(0), _proof(0));
         uint256 bits = uint256(1) << (index % 256);
         assertEq(uint256(vm.load(address(drop), slot)), bits);
         vm.prank(owner);
-        drop.claim(sameWord, root, new bytes32[](0));
+        drop.claim(sameWord, _leaf(1), _proof(1));
         bits |= uint256(1) << (sameWord % 256);
         assertEq(uint256(vm.load(address(drop), slot)), bits);
         assertFalse(drop.isClaimed(neighbor));
         vm.prank(user);
-        drop.claim(neighbor, root, new bytes32[](0));
+        drop.claim(neighbor, _leaf(2), _proof(2));
         assertEq(uint256(vm.load(address(drop), slot)), bits);
-        _assertClaim(index, user, root, UNLOCK);
-        _assertClaim(sameWord, owner, root, UNLOCK);
-        _assertClaim(neighbor, user, root, UNLOCK);
+        _assertClaim(index, user, _leaf(0), UNLOCK);
+        _assertClaim(sameWord, owner, _leaf(1), UNLOCK);
+        _assertClaim(neighbor, user, _leaf(2), UNLOCK);
     }
 
     function testFuzzLateDeploymentCannotReopenOnUint64Wrap(uint256 seed) public {
         // The low 64 bits alone look like an in-window timestamp.
         vm.warp((uint256(1) << 64) + bound(seed, UNLOCK, EXPIRY - 1));
-        TimeLockMerkleDropH05 late = new TimeLockMerkleDropH05();
+        TimeLockMerkleDropH05 late = _deployWithRoot(_treeRoot());
         assertFalse(late.isWindowOpen());
         vm.expectRevert(TimeLockMerkleDropH05.DropExpired.selector);
-        late.claim(0, root, new bytes32[](0));
+        late.claim(0, _leaf(0), _proof(0));
         assertFalse(late.isClaimed(0));
         vm.deal(address(late), 1 wei);
         vm.prank(owner);
         late.sweepAfterExpiry(user);
         assertEq(user.balance, 1 wei);
+    }
+
+    function _expectInvalidProof(uint256 index, bytes32 leaf, bytes32[] memory proof) private {
+        vm.prank(owner);
+        vm.expectRevert(TimeLockMerkleDropH05.InvalidProof.selector);
+        drop.claim(index, leaf, proof);
+        assertFalse(drop.isClaimed(index));
+        (address claimant,,) = drop.claimRecord(index);
+        assertEq(claimant, address(0));
     }
 
     function _assertClaim(uint256 index, address expectedUser, bytes32 expectedLeaf, uint256 expectedTime)
