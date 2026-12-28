@@ -47,7 +47,17 @@ at the final second.
 1. Before unlock: `NotYetUnlocked()`.
 2. At or after expiry: `DropExpired()`.
 3. Already recorded index: `AlreadyClaimed()`.
-4. Failed OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`: `InvalidProof()`.
+4. Empty proof, or failed OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`:
+   `InvalidProof()`.
+
+A claim needs a proof with at least one sibling. OpenZeppelin's `verify` returns
+the leaf unchanged for an empty proof, so without this rule the public
+`MERKLE_ROOT` would be its own valid leaf and any address, holding no tree data,
+could take every index. `claim(index, MERKLE_ROOT, [])` therefore reverts with
+`InvalidProof()` for every caller and index. **Assumption:** the organizer's tree
+has at least two leaves, so every genuine proof has at least one element. A
+derangement cannot have fewer than two participants; a one-leaf tree (root equal
+to its only leaf) would be unclaimable on this contract.
 
 On success it sets a bit in a packed bitmap (256 indices per word), records
 `msg.sender`, the supplied leaf and `uint64(block.timestamp)`, then emits
@@ -62,25 +72,52 @@ an unused index returns all zeros. `isClaimed(index)` is the authoritative dupli
 check. Records remain available after expiry and after any sweep.
 `verifyLeaf(leaf, proof)` is a timeless view of sorted-pair Merkle membership;
 it does not check window or claimed status. The proof is leaf-to-root, with each
-sibling pair sorted as OpenZeppelin specifies.
+sibling pair sorted as OpenZeppelin specifies. It is exactly
+`MerkleProof.verify(proof, MERKLE_ROOT, leaf)` as requested, so for the single
+input `(MERKLE_ROOT, [])` it returns `true` although `claim` rejects it. A
+front end should treat an empty proof as invalid.
 
 **This API verifies opaque bytes32 values; it does not enforce participant
 identity, index-to-leaf binding, leaf uniqueness, or the derangement rule.**
-The same valid leaf/proof may be recorded at multiple unused indices by any
-caller. Someone seeing a pending claim can submit the same index first and be
-recorded as claimant. Also, OpenZeppelin accepts `leaf = MERKLE_ROOT` with an
-empty proof: that is sufficient to claim any unused index during the window.
-This behavior follows directly from the required verification API and is covered
-by tests. Do not treat these records as authenticated assignments, one-person
-claims, or entitlement to money or tokens.
+A caller with no tree data cannot claim: the root with an empty proof is
+rejected. But a valid `(leaf, proof)` becomes public the moment its claim is
+broadcast, and from then on:
 
-No participant dataset, leaf encoding, or nonempty valid proof was supplied.
-The tests use the root/empty-proof case for valid claims without substituting
-the root or mocking cryptography; they also test invalid leaves and nonempty
-invalid proofs. They do not establish that an external Secret Santa dataset
-matches this root. The organizer must validate and distribute that dataset and
-enforce the assignment rules outside this contract. Enforcing participant/index
-binding on chain would require a separately approved API and leaf-format change.
+- the same leaf/proof may be recorded at any other unused index by any caller,
+  so the holder of that index then gets `AlreadyClaimed()` there;
+- someone seeing a pending claim can submit it first and be recorded as claimant;
+- each proof also publishes its sibling leaf and the interior nodes on its path,
+  and an interior node presented with its own (shorter, non-empty) proof verifies
+  like a leaf.
+
+This follows from the requested `claim(index, leaf, proof)` shape with an
+index-keyed `AlreadyClaimed` and is covered by tests
+(`testOpaqueLeafCanBeReusedAtDifferentIndicesByDifferentCallers`,
+`testOpaqueInteriorNodeWithItsProofIsAccepted`). A holder whose index was taken
+can still record their leaf at another unused index. Do not treat these records
+as authenticated assignments, one-person claims, or entitlement to money or
+tokens: read a record as "someone presented this valid tree value", and match
+`claimant`, `leaf` and `index` against the organizer's dataset off chain.
+
+A used-leaf guard (one claim per leaf) was evaluated and not adopted: because
+every proof publishes its sibling leaf, anyone could spend that leaf once at any
+index and its real holder would be refused at every index for good, which is
+worse than a taken index. Closing these gaps properly means binding the leaf to
+`index` and `msg.sender` on chain, which needs the organizer's exact leaf
+encoding. It was not supplied, and a guessed encoding that did not match the
+fixed root would make every claim fail. That is a separately approved API and
+leaf-format decision for the requester.
+
+No participant dataset, leaf encoding, or valid proof for `MERKLE_ROOT` was
+supplied, so no test can make a successful claim against the production root.
+Success paths run on the contract's own runtime bytecode with only the 32-byte
+root constant replaced by the root of a known test tree (`_deployWithRoot` in
+the test; `testFixtureDiffersFromProductionOnlyInRootConstant` proves nothing
+else differs). Nothing is mocked. Time gates, empty-proof rejection and invalid
+proofs are also tested on the unmodified production contract. The tests do not
+establish that an external Secret Santa dataset matches this root. The organizer
+must validate and distribute that dataset and enforce the assignment rules
+outside this contract.
 
 ## Optional ETH and owner responsibilities
 
@@ -120,8 +157,10 @@ forge fmt --check
 
 Fuzz tests run 512 cases per property. The suite tests window boundaries,
 timestamp-independent deployment, factory-independent ownership, event and
-record contents, validation order, invalid proofs, duplicate claims, bitmap
-word boundaries and maximum indices, leaf reuse, ETH conservation, all sweep
+record contents, validation order, valid two- and four-leaf proofs, rejection
+of the root with an empty proof for every caller, index and in-window time,
+wrong leaves and siblings, truncated and over-long proofs, duplicate claims,
+bitmap word boundaries and maximum indices, leaf reuse, ETH conservation, all sweep
 gates, failed-send recovery and reentrancy by an authorized owner receiver.
 Deployment tests also rehearse zero-argument CREATE2 deployment, EIP-170 size,
 and the supplied deployment floor's forbidden-opcode scan.
@@ -145,9 +184,11 @@ The operator must:
    settings are required.
 3. Verify the deployed source/bytecode and read back owner, root, hour, schedule,
    symbol and supply. Publish the confirmed address through the launch handoff.
-4. Validate the external dataset against the root, distribute proof material,
-   and explain the public, unbound claim semantics before directing participants
-   to submit claims. The contract alone does not implement a Secret Santa draw.
+4. Validate the external dataset against the root, confirm the tree has at least
+   two leaves (every distributed proof must have at least one element, or its
+   claim reverts), distribute proof material, and explain the public, unbound
+   claim semantics before directing participants to submit claims. The contract
+   alone does not implement a Secret Santa draw.
 5. Secure control of the fixed owner. If ETH is ever received, the owner chooses
    an appropriate payable recipient and calls `sweepAfterExpiry` at or after
    2026-12-31 22:00:00 UTC. No timer or keeper runs inside the contract.
